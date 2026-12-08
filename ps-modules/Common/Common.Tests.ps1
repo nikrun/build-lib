@@ -37,40 +37,109 @@ Describe 'Resolve-BuildVersion' {
     }
 }
 
-Describe 'New-ReleaseNotesSpec & New-ReleaseNotesMarkdown' {
-    It 'parses changelog.yml into JSON spec and Markdown notes ignoring date metadata' {
-        $dir = Join-Path $TestDrive 'notes-test'
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        $clPath = Join-Path $dir 'changelog.yml'
-        @"
-changelog:
-  - version: 0.2.0
-    changes:
-      added: []
-      fixed: []
-  - version: 0.1.0
-    date: '2026-11-17'
-    changes:
-      added:
-        - 'Initial CLI release'
-      fixed:
-        - 'Fix edge case in ''nik lsp'''
-      removed: []
-"@ | Set-Content -Path $clPath -Encoding UTF8
+Describe 'New-GitReleaseNotesMarkdown' {
+    BeforeAll {
+        function New-TestGitRepo([string]$Dir) {
+            New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+            & git -C $Dir init -q
+            if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+            & git -C $Dir config user.name 'Test User'
+            & git -C $Dir config user.email 'test@example.com'
+        }
+        function Add-TestCommit([string]$Dir, [string]$Message) {
+            & git -C $Dir commit --allow-empty -q -m $Message
+            if ($LASTEXITCODE -ne 0) { throw "git commit failed: $Message" }
+        }
+        function Add-TestTag([string]$Dir, [string]$TagName) {
+            & git -C $Dir tag $TagName
+            if ($LASTEXITCODE -ne 0) { throw "git tag failed: $TagName" }
+        }
+    }
 
-        $jsonFile = New-ReleaseNotesSpec -ChangelogPath $clPath -CleanVersion '0.1.0' -ProductKey 'nik' -VersionTag 'v0.1.0-build.5-channel.stable' -OutDir $dir
-        $jsonFile | Should -Be 'nik-v0.1.0-build.5-channel.stable-release-notes.json'
-        $parsed = Get-Content (Join-Path $dir $jsonFile) -Raw | ConvertFrom-Json
-        $parsed.added[0] | Should -Be 'Initial CLI release'
-        $parsed.fixed[0] | Should -Be "Fix edge case in 'nik lsp'"
+    It 'collects cumulative changes since last stable tag, ignores insider tags, and filters noise' {
+        $repo = Join-Path $TestDrive 'git-notes-cumul'
+        New-TestGitRepo $repo
+        Add-TestCommit $repo 'feat: initial release'
+        Add-TestTag $repo 'v0.1.0-build.1-channel.stable'
+        Add-TestCommit $repo 'chore: bump version to 0.2.0'
+        Add-TestCommit $repo 'feat(cli): add nik clean'
+        Add-TestTag $repo 'v0.2.0-build.2-channel.insider'
+        Add-TestCommit $repo 'fix(lsp): keep open diagnostics'
+        Add-TestCommit $repo 'test(cli): add unit tests'
+        Add-TestCommit $repo 'docs(changelog): old entry'
+        Add-TestCommit $repo 'feat(sdk)!: adopt nested SDK schema'
+        Add-TestCommit $repo 'Rename legacy helper'
 
-        $mdPath = Join-Path $dir 'release-notes.md'
-        New-ReleaseNotesMarkdown -ChangelogPath $clPath -CleanVersion '0.1.0' -ProductName 'Nikrun CLI' -VersionTag 'v0.1.0-build.5-channel.stable' -OutputPath $mdPath | Out-Null
-        $md = Get-Content $mdPath -Raw
-        $md | Should -Not -Match '(?m)^## '
-        $md | Should -Match '### Added'
-        $md | Should -Match 'Initial CLI release'
-        $md | Should -Not -Match '### Removed'
+        $outDir = Join-Path $TestDrive 'out-cumul'
+        $fileName = New-GitReleaseNotesMarkdown -RepoDir $repo -ProductKey 'nik' -VersionTag 'v0.2.0-build.3-channel.insider' -OutDir $outDir -Repository 'nikrun/cli'
+        $fileName | Should -Be 'nik-v0.2.0-build.3-channel.insider-release-notes.md'
+        $md = Get-Content (Join-Path $outDir $fileName) -Raw
+
+        $md | Should -Match '### Breaking Changes'
+        $md | Should -Match '\*\*sdk:\*\* adopt nested SDK schema \(\[[0-9a-f]+\]\(https://github\.com/nikrun/cli/commit/[0-9a-f]+\)\)'
+        $md | Should -Match '### Features'
+        $md | Should -Match '\*\*cli:\*\* add nik clean'
+        $md | Should -Not -Match 'initial release'
+        $md | Should -Match '### Bug Fixes'
+        $md | Should -Match '\*\*lsp:\*\* keep open diagnostics'
+        $md | Should -Match '### Other Changes'
+        $md | Should -Match 'Rename legacy helper'
+        $md | Should -Not -Match 'bump version'
+        $md | Should -Not -Match 'add unit tests'
+        $md | Should -Not -Match 'old entry'
+        $md | Should -Match '\*\*Full Changelog:\*\* https://github\.com/nikrun/cli/compare/v0\.1\.0-build\.1-channel\.stable\.\.\.v0\.2\.0-build\.3-channel\.insider'
+    }
+
+    It 'includes all commits when no prior stable tag exists' {
+        $repo = Join-Path $TestDrive 'git-notes-no-stable'
+        New-TestGitRepo $repo
+        Add-TestCommit $repo 'feat: initial extension'
+        Add-TestTag $repo 'v0.1.0-build.1-channel.insider'
+        Add-TestCommit $repo 'fix(dap): handle launch args'
+
+        $outDir = Join-Path $TestDrive 'out-no-stable'
+        $fileName = New-GitReleaseNotesMarkdown -RepoDir $repo -ProductKey 'nikrun-vscode' -VersionTag 'v0.1.0-build.2-channel.insider' -OutDir $outDir -Repository 'nikrun/vscode'
+        $fileName | Should -Be 'nikrun-vscode-v0.1.0-build.2-channel.insider-release-notes.md'
+        $md = Get-Content (Join-Path $outDir $fileName) -Raw
+
+        $md | Should -Match 'initial extension'
+        $md | Should -Match '\*\*dap:\*\* handle launch args'
+        $md | Should -Match '\*\*Full Changelog:\*\* https://github\.com/nikrun/vscode/commits/v0\.1\.0-build\.2-channel\.insider'
+    }
+
+    It 'ignores VersionTag when already tagged on HEAD (workflow re-run)' {
+        $repo = Join-Path $TestDrive 'git-notes-rerun'
+        New-TestGitRepo $repo
+        Add-TestCommit $repo 'feat: base release'
+        Add-TestTag $repo 'v0.1.0-build.1-channel.stable'
+        Add-TestCommit $repo 'fix: repair crash on exit'
+        Add-TestTag $repo 'v0.2.0-build.4-channel.stable'
+
+        $outDir = Join-Path $TestDrive 'out-rerun'
+        $fileName = New-GitReleaseNotesMarkdown -RepoDir $repo -ProductKey 'nik' -VersionTag 'v0.2.0-build.4-channel.stable' -OutDir $outDir -Repository 'nikrun/cli'
+        $fileName | Should -Be 'nik-v0.2.0-build.4-channel.stable-release-notes.md'
+        $md = Get-Content (Join-Path $outDir $fileName) -Raw
+
+        $md | Should -Match 'repair crash on exit'
+        $md | Should -Match '\*\*Full Changelog:\*\* https://github\.com/nikrun/cli/compare/v0\.1\.0-build\.1-channel\.stable\.\.\.v0\.2\.0-build\.4-channel\.stable'
+    }
+
+    It 'falls back to Maintenance section when only build/test commits exist' {
+        $repo = Join-Path $TestDrive 'git-notes-maint'
+        New-TestGitRepo $repo
+        Add-TestCommit $repo 'feat: base release'
+        Add-TestTag $repo 'v0.1.0-build.1-channel.stable'
+        Add-TestCommit $repo 'build: update CI workflow'
+        Add-TestCommit $repo 'chore: bump version to 0.2.0'
+
+        $outDir = Join-Path $TestDrive 'out-maint'
+        $fileName = New-GitReleaseNotesMarkdown -RepoDir $repo -ProductKey 'nik' -VersionTag 'v0.2.0-build.5-channel.insider' -OutDir $outDir -Repository 'nikrun/cli'
+        $fileName | Should -Be 'nik-v0.2.0-build.5-channel.insider-release-notes.md'
+        $md = Get-Content (Join-Path $outDir $fileName) -Raw
+
+        $md | Should -Match '### Maintenance'
+        $md | Should -Match 'update CI workflow'
+        $md | Should -Not -Match 'bump version'
     }
 }
 
@@ -97,12 +166,14 @@ Describe 'New-Manifest' {
         $dir = Join-Path $TestDrive 'm3'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $specs = [ordered]@{
-            'release-notes' = 'nik-v1-release-notes.json'
+            'release-notes' = 'nik-v1-release-notes.md'
+            sbom            = 'nikrun-vscode-v1-sbom.cdx.json'
             empty           = [ordered]@{}
         }
         New-Manifest -ProductKey nik -ProductName 'Nikrun CLI' -VersionTag v1 -OutDir $dir -Downloads $script:downloads -Specs $specs | Out-Null
         $product = (Read-Manifest $dir).nik
-        $product.specs.'release-notes' | Should -Be 'nik-v1-release-notes.json'
+        $product.specs.'release-notes' | Should -Be 'nik-v1-release-notes.md'
+        $product.specs.sbom | Should -Be 'nikrun-vscode-v1-sbom.cdx.json'
         $product.specs.PSObject.Properties.Name | Should -Not -Contain 'empty'
     }
 }

@@ -16,7 +16,7 @@
 
 ---
 
-**Nikrun Build Library** centralizes cross-platform versioning, Keep-a-Changelog release-note generation, SHA-256 release manifests, archive packaging, SBOM generation, and post-release version bump automation across the **Nikrun** ecosystem.
+**Nikrun Build Library** centralizes cross-platform versioning, commit-based GitHub Release notes, SHA-256 release manifests, archive packaging, SBOM generation, and post-release version bump automation across the **Nikrun** ecosystem.
 
 It is consumed as a Git submodule (`build-lib/`) in [`nikrun/cli`](https://github.com/nikrun/cli) and [`nikrun/vscode`](https://github.com/nikrun/vscode).
 
@@ -26,12 +26,12 @@ It is consumed as a Git submodule (`build-lib/`) in [`nikrun/cli`](https://githu
 
 - **Shared PowerShell Module (`ps-modules/Common/`):** Imported by each repository's `build.ps1`:
   - `Resolve-BuildVersion` — Resolves `CleanVersion` (`X.Y.Z`) and `VersionTag` (`vX.Y.Z-build.N-channel.<dev|insider|stable>`) from `version.txt` or `-Version`.
-  - `New-ReleaseNotesSpec` & `New-ReleaseNotesMarkdown` — Parses `changelog.yml` into `<product>-<versionTag>-release-notes.json` and formatted GitHub Release Markdown notes.
+  - `New-GitReleaseNotesMarkdown` — Generates `<product>-<versionTag>-release-notes.md` (referenced in `manifest.json` under `specs["release-notes"]`) from Conventional Commits since the previous `*-channel.stable` tag (cumulative for both `stable` and `insider`).
   - `New-Manifest` — Generates `manifest.json` describing product downloads, file sizes, SHA-256 checksums, and release metadata.
   - `New-ZipArchive` & `Get-FileSha256` — Cross-platform `.zip` packaging (preserving Unix executable permissions) and SHA-256 digest calculation.
   - `New-NpmCycloneDxSbom` — Generates CycloneDX JSON SBOMs (`*-sbom.cdx.json`) enriched with `package-lock.json` integrity hashes.
   - `Invoke-BuildLibTests` — Runs the Pester 5+ unit test suite (`Common.Tests.ps1`).
-- **Composite GitHub Action (`github-actions/bump-version/`):** Increments `version.txt` (`patch`, `minor`, `major`), stamps the release date and next version section into `changelog.yml` (and `package.json` when present), and opens a Pull Request against `main` after `stable` releases.
+- **Composite GitHub Action (`github-actions/bump-version/`):** Increments `version.txt` (`patch`, `minor`, `major`) and `package.json` when present, and opens a Pull Request against `main` after `stable` releases.
 
 ---
 
@@ -52,11 +52,11 @@ Invoke-BuildLibTests
 build-lib/
 ├── github-actions/
 │   └── bump-version/
-│       └── action.yml             # Post-release SemVer & changelog bump composite action
+│       └── action.yml             # Post-release SemVer bump composite action
 └── ps-modules/
     └── Common/
         ├── Common.psd1            # PowerShell module manifest
-        ├── Common.psm1            # Versioning, changelog, manifest, archive & SBOM functions
+        ├── Common.psm1            # Versioning, release notes, manifest, archive & SBOM functions
         └── Common.Tests.ps1       # Pester 5+ unit test suite
 ```
 

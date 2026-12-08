@@ -1,5 +1,5 @@
 name: Auto-Increment Version
-description: Increments the version string in version.txt (and changelog.yml / package.json if present) and creates a Pull Request against main on stable releases
+description: Increments the version string in version.txt (and package.json if present) and creates a Pull Request against main on stable releases
 
 inputs:
   channel:
@@ -69,73 +69,8 @@ runs:
           git checkout -B "$BRANCH_NAME"
 
           printf '%s\n' "$NEW_VERSION" > version.txt
-          export NEW_VERSION
-
-          # Update changelog.yml without external PyYAML dependency
-          if [ -f changelog.yml ]; then
-            python3 - <<'PY'
-        import datetime, os, re
-
-        file_path = "changelog.yml"
-        new_ver = os.environ["NEW_VERSION"].lstrip("v")
-        today = datetime.date.today().isoformat()
-
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
-
-        # Stamp date onto the first existing '- version: ...' entry if it has no 'date:' before 'changes:'
-        first_ver_idx = None
-        for idx, line in enumerate(lines):
-            if re.match(r"^\s*-\s*version:\s*", line):
-                first_ver_idx = idx
-                break
-
-        if first_ver_idx is not None:
-            has_date = False
-            for j in range(first_ver_idx + 1, min(first_ver_idx + 5, len(lines))):
-                if re.match(r"^\s*date:\s*", lines[j]):
-                    has_date = True
-                    break
-                if re.match(r"^\s*changes:\s*", lines[j]) or re.match(r"^\s*-\s*version:\s*", lines[j]):
-                    break
-            if not has_date:
-                indent_match = re.match(r"^(\s*)-\s*version:", lines[first_ver_idx])
-                prop_indent = (indent_match.group(1) if indent_match else "  ") + "  "
-                lines.insert(first_ver_idx + 1, f"{prop_indent}date: '{today}'")
-
-        new_block = [
-            f"  - version: {new_ver}",
-            "    changes:",
-            "      added: []",
-            "      changed: []",
-            "      deprecated: []",
-            "      fixed: []",
-            "      removed: []",
-            "      security: []",
-        ]
-
-        header_idx = None
-        for idx, line in enumerate(lines):
-            if re.match(r"^changelog:\s*$", line):
-                header_idx = idx
-                break
-
-        if header_idx is not None:
-            lines = lines[: header_idx + 1] + new_block + lines[header_idx + 1 :]
-        else:
-            lines = ["changelog:"] + new_block + lines
-
-        with open(file_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(lines) + "\n")
-
-        print(f"Updated changelog.yml with new version {new_ver}")
-        PY
-          fi
 
           git add version.txt
-          if [ -f changelog.yml ]; then
-            git add changelog.yml
-          fi
 
           # Keep package.json (& package-lock.json) in sync when present (e.g. vscode extension)
           if [ -f package.json ] && command -v npm >/dev/null 2>&1; then

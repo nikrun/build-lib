@@ -10,148 +10,224 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
-function ConvertFrom-ChangelogYml {
+function Invoke-GitUtf8 {
     <#
     .SYNOPSIS
-    Parses a Nikrun changelog.yml and returns the Keep-a-Changelog-style
-    category ordered dictionary for one version (falls back to the first/latest
-    entry if the requested version isn't found). Private helper, not exported.
+    Runs git in RepoDir with UTF-8 stdout/stderr decoding (compatible with
+    Windows PowerShell 5.1 and PowerShell 7+ across platforms). Private helper.
     #>
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory)] [string]$ChangelogPath,
-        [Parameter(Mandatory)] [string]$CleanVersion
+        [Parameter(Mandatory)] [string]$RepoDir,
+        [Parameter(Mandatory)] [string[]]$Arguments
     )
 
-    $changesObj = [ordered]@{}
-    if (-not (Test-Path $ChangelogPath)) {
-        return $changesObj
-    }
+    $gitCmd = Get-Command git -ErrorAction Stop
+    $allArgs = @('-C', $RepoDir, '-c', 'core.quotepath=false') + $Arguments
 
-    $lines = Get-Content -Path $ChangelogPath -Encoding UTF8
-    $currentCategory = ""
-    $versions = @()
-    $currentVersion = $null
-
-    foreach ($line in $lines) {
-        if ($line -match "^\s*-\s*version:\s*(.+)") {
-            $currentVersion = @{
-                Version = ($matches[1].Trim().Trim("'").Trim('"') -replace '^v', '')
-                Changes = [ordered]@{}
-            }
-            $versions += $currentVersion
-            $currentCategory = ""
-        } elseif ($null -ne $currentVersion) {
-            if ($line -match "^\s*date:\s*(.+)") {
-                continue
-            } elseif ($line -match "^\s*([a-zA-Z0-9_]+):\s*$") {
-                if ($matches[1] -ne "changes") {
-                    $currentCategory = $matches[1]
-                    $currentVersion.Changes[$currentCategory] = @()
-                }
-            } elseif ($line -match "^\s*([a-zA-Z0-9_]+):\s*\[\]\s*$") {
-                $currentCategory = $matches[1]
-                $currentVersion.Changes[$currentCategory] = @()
-            } elseif ($line -match "^\s*-\s*(.+)") {
-                if ($currentCategory) {
-                    $val = $matches[1].Trim()
-                    if ($val.StartsWith("'") -and $val.EndsWith("'")) {
-                        $val = $val.Substring(1, $val.Length - 2).Replace("''", "'")
-                    } elseif ($val.StartsWith('"') -and $val.EndsWith('"')) {
-                        $val = $val.Substring(1, $val.Length - 2)
-                    }
-                    $currentVersion.Changes[$currentCategory] += $val
+    $quotedArgs = foreach ($arg in $allArgs) {
+        if ($arg.Length -eq 0) {
+            '""'
+        } elseif ($arg -notmatch '[\s"]') {
+            $arg
+        } else {
+            $sb = [System.Text.StringBuilder]::new('"')
+            $bs = 0
+            foreach ($ch in $arg.ToCharArray()) {
+                if ($ch -eq '\') {
+                    $bs++
+                } elseif ($ch -eq '"') {
+                    $null = $sb.Append('\', $bs * 2 + 1).Append('"')
+                    $bs = 0
+                } else {
+                    if ($bs -gt 0) { $null = $sb.Append('\', $bs); $bs = 0 }
+                    $null = $sb.Append($ch)
                 }
             }
+            if ($bs -gt 0) { $null = $sb.Append('\', $bs * 2) }
+            $null = $sb.Append('"')
+            $sb.ToString()
         }
     }
 
-    $target = $null
-    foreach ($v in $versions) {
-        if ($v.Version -eq $CleanVersion) {
-            $target = $v
-            break
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $gitCmd.Source
+    $psi.Arguments = ($quotedArgs -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+        $null = $proc.Start()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $proc.WaitForExit()
+        $stderr = $errTask.GetAwaiter().GetResult()
+        if ($proc.ExitCode -ne 0) {
+            throw "git $($Arguments -join ' ') failed (exit $($proc.ExitCode)): $stderr"
         }
+        return $stdout
+    } finally {
+        $proc.Dispose()
     }
-    if ($null -eq $target -and $versions.Count -gt 0) {
-        $target = $versions[0]
-    }
-
-    if ($target) {
-        $changesObj = $target.Changes
-    }
-
-    return $changesObj
 }
 
-function New-ReleaseNotesSpec {
+function New-GitReleaseNotesMarkdown {
     <#
     .SYNOPSIS
-    Parses ChangelogPath for CleanVersion and writes
-    "<ProductKey>-<VersionTag>-release-notes.json" in OutDir.
-    Returns the generated file's name (not full path).
+    Generates GitHub-flavored Markdown release notes from Conventional Commits
+    since the previous stable release tag (cumulative for both stable and
+    insider channels), writes "<ProductKey>-<VersionTag>-release-notes.md" in
+    OutDir, and returns the generated file's name (not full path).
     #>
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory)] [string]$ChangelogPath,
-        [Parameter(Mandatory)] [string]$CleanVersion,
+        [Parameter(Mandatory)] [string]$RepoDir,
         [Parameter(Mandatory)] [string]$ProductKey,
         [Parameter(Mandatory)] [string]$VersionTag,
-        [Parameter(Mandatory)] [string]$OutDir
+        [Parameter(Mandatory)] [string]$OutDir,
+        [string]$Repository = "",
+        [string]$BaseTag = "",
+        [string]$BaseTagPattern = "*-channel.stable"
     )
 
-    $changesObj = ConvertFrom-ChangelogYml -ChangelogPath $ChangelogPath -CleanVersion $CleanVersion
+    if ([string]::IsNullOrWhiteSpace($BaseTag)) {
+        $rawTags = Invoke-GitUtf8 -RepoDir $RepoDir -Arguments @(
+            'tag', '-l', $BaseTagPattern, '--merged', 'HEAD', '--sort=-v:refname', '--sort=-creatordate'
+        )
+        $resolvedBaseTag = ""
+        foreach ($line in ($rawTags -split "\r?\n")) {
+            $tag = $line.Trim()
+            if (-not $tag -or $tag -eq $VersionTag) { continue }
+            $resolvedBaseTag = $tag
+            break
+        }
+    } else {
+        $resolvedBaseTag = $BaseTag.Trim()
+    }
 
-    $releaseNotesFileName = "$ProductKey-$VersionTag-release-notes.json"
-    $releaseNotesPath = Join-Path $OutDir $releaseNotesFileName
-    $json = $changesObj | ConvertTo-Json -Depth 5 -Compress
-    Write-Utf8NoBom -Path $releaseNotesPath -Content "$json`n"
-
-    return $releaseNotesFileName
-}
-
-function New-ReleaseNotesMarkdown {
-    <#
-    .SYNOPSIS
-    Formats ChangelogPath for CleanVersion as GitHub-flavored Markdown and writes
-    it to OutputPath. Returns OutputPath.
-    #>
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory)] [string]$ChangelogPath,
-        [Parameter(Mandatory)] [string]$CleanVersion,
-        [Parameter(Mandatory)] [string]$ProductName,
-        [Parameter(Mandatory)] [string]$VersionTag,
-        [Parameter(Mandatory)] [string]$OutputPath
+    $range = if ($resolvedBaseTag) { "$resolvedBaseTag..HEAD" } else { "HEAD" }
+    $rawLog = Invoke-GitUtf8 -RepoDir $RepoDir -Arguments @(
+        'log', '--no-merges', '--format=%H%x1f%h%x1f%s%x1f%b%x1e', $range
     )
 
-    $changesObj = ConvertFrom-ChangelogYml -ChangelogPath $ChangelogPath -CleanVersion $CleanVersion
-    $titles = [ordered]@{
-        added      = "Added"
-        changed    = "Changed"
-        deprecated = "Deprecated"
-        fixed      = "Fixed"
-        removed    = "Removed"
-        security   = "Security"
+    $categories = [ordered]@{
+        'Breaking Changes' = [System.Collections.Generic.List[string]]::new()
+        'Features'         = [System.Collections.Generic.List[string]]::new()
+        'Bug Fixes'        = [System.Collections.Generic.List[string]]::new()
+        'Security'         = [System.Collections.Generic.List[string]]::new()
+        'Performance'      = [System.Collections.Generic.List[string]]::new()
+        'Refactoring'      = [System.Collections.Generic.List[string]]::new()
+        'Documentation'    = [System.Collections.Generic.List[string]]::new()
+        'Other Changes'    = [System.Collections.Generic.List[string]]::new()
+    }
+    $maintenanceItems = [System.Collections.Generic.List[string]]::new()
+
+    $commitRx = [regex]'^(?<type>[a-zA-Z]+)(?:\((?<scope>[^)]+)\))?(?<breaking>!)?:\s*(?<desc>.+)$'
+    $records = $rawLog -split [char]0x1E
+    foreach ($rec in $records) {
+        if ([string]::IsNullOrWhiteSpace($rec)) { continue }
+        $parts = $rec -split [char]0x1F, 4
+        if ($parts.Count -lt 3) { continue }
+
+        $fullHash  = $parts[0].Trim()
+        $shortHash = $parts[1].Trim()
+        $subject   = $parts[2].Trim()
+        $body      = if ($parts.Count -ge 4) { $parts[3] } else { "" }
+        if (-not $fullHash -or -not $subject) { continue }
+
+        $refSuffix = if ($Repository) {
+            " ([$shortHash](https://github.com/$Repository/commit/$fullHash))"
+        } else {
+            " (``$shortHash``)"
+        }
+
+        $match = $commitRx.Match($subject)
+        if ($match.Success) {
+            $type       = $match.Groups['type'].Value.ToLowerInvariant()
+            $scope      = $match.Groups['scope'].Value.Trim()
+            $breaking   = $match.Groups['breaking'].Value
+            $desc       = $match.Groups['desc'].Value.Trim()
+            $isBreaking = ($breaking -eq '!') -or ($body -match '(?m)^BREAKING[ -]CHANGE:\s*')
+
+            if (-not $isBreaking) {
+                if ($type -eq 'chore' -and ($desc -match '^bump version\b' -or $scope -eq 'release')) {
+                    continue
+                }
+                if ($type -eq 'docs' -and $scope -ieq 'changelog') {
+                    continue
+                }
+            }
+
+            $bullet = if ($scope) {
+                "- **${scope}:** $desc$refSuffix"
+            } else {
+                "- $desc$refSuffix"
+            }
+
+            if ($isBreaking) {
+                $categories['Breaking Changes'].Add($bullet)
+            } else {
+                switch ($type) {
+                    'feat'     { $categories['Features'].Add($bullet) }
+                    'fix'      { $categories['Bug Fixes'].Add($bullet) }
+                    'security' { $categories['Security'].Add($bullet) }
+                    'sec'      { $categories['Security'].Add($bullet) }
+                    'perf'     { $categories['Performance'].Add($bullet) }
+                    'refactor' { $categories['Refactoring'].Add($bullet) }
+                    'docs'     { $categories['Documentation'].Add($bullet) }
+                    { $_ -in @('chore', 'ci', 'test', 'style', 'build') } {
+                        $maintenanceItems.Add($bullet)
+                    }
+                    default { $categories['Other Changes'].Add($bullet) }
+                }
+            }
+        } else {
+            if ($subject -match '^Merge ') { continue }
+            $isBreaking = ($body -match '(?m)^BREAKING[ -]CHANGE:\s*')
+            $bullet = "- $subject$refSuffix"
+            if ($isBreaking) {
+                $categories['Breaking Changes'].Add($bullet)
+            } else {
+                $categories['Other Changes'].Add($bullet)
+            }
+        }
     }
 
     $sections = [System.Collections.Generic.List[string]]::new()
-    foreach ($key in $changesObj.Keys) {
-        $items = @($changesObj[$key])
+    foreach ($heading in $categories.Keys) {
+        $items = $categories[$heading]
         if ($items.Count -eq 0) { continue }
-        $heading = if ($titles.Contains($key)) { $titles[$key] } else { $key }
-        $bullets = ($items | ForEach-Object { "- $_" }) -join "`n"
-        $sections.Add("### $heading`n`n$bullets")
+        $sections.Add("### $heading`n`n" + ($items -join "`n"))
     }
 
-    $body = if ($sections.Count -gt 0) {
-        ($sections -join "`n`n") + "`n"
-    } else {
-        "Automatically generated release.`n"
+    if ($sections.Count -eq 0) {
+        if ($maintenanceItems.Count -gt 0) {
+            $sections.Add("### Maintenance`n`n" + ($maintenanceItems -join "`n"))
+        } elseif ($resolvedBaseTag) {
+            $sections.Add("No notable changes since ``$resolvedBaseTag``.")
+        } else {
+            $sections.Add("Automatically generated release.")
+        }
     }
 
-    Write-Utf8NoBom -Path $OutputPath -Content $body
-    return $OutputPath
+    if ($Repository) {
+        if ($resolvedBaseTag) {
+            $sections.Add("**Full Changelog:** https://github.com/$Repository/compare/$resolvedBaseTag...$VersionTag")
+        } else {
+            $sections.Add("**Full Changelog:** https://github.com/$Repository/commits/$VersionTag")
+        }
+    }
+
+    $fileName = "$ProductKey-$VersionTag-release-notes.md"
+    $outputPath = Join-Path $OutDir $fileName
+    $content = ($sections -join "`n`n") + "`n"
+    Write-Utf8NoBom -Path $outputPath -Content $content
+    return $fileName
 }
 
 function Remove-EmptyEntries {
@@ -469,8 +545,7 @@ function Invoke-BuildLibTests {
 
 Export-ModuleMember -Function @(
     'Resolve-BuildVersion',
-    'New-ReleaseNotesSpec',
-    'New-ReleaseNotesMarkdown',
+    'New-GitReleaseNotesMarkdown',
     'New-Manifest',
     'Get-FileSha256',
     'New-ZipArchive',
