@@ -6,9 +6,9 @@ inputs:
     description: 'Release channel (stable or insider)'
     required: true
   increment:
-    description: 'Version increment method (none, patch, minor, major)'
-    required: true
-    default: 'none'
+    description: 'Version increment method for stable releases (patch, minor, major)'
+    required: false
+    default: 'patch'
   github-token:
     description: 'GitHub token for pushing the branch and creating the Pull Request'
     required: true
@@ -25,9 +25,13 @@ runs:
       run: |
         set -euo pipefail
         CHANNEL="${INPUT_CHANNEL}"
-        INCREMENT="${INPUT_INCREMENT}"
+        INCREMENT="${INPUT_INCREMENT:-patch}"
 
-        if [ "$CHANNEL" = "stable" ] && [ "$INCREMENT" != "none" ]; then
+        if [ "$CHANNEL" = "stable" ]; then
+          if [ -z "$INCREMENT" ] || [ "$INCREMENT" = "none" ]; then
+            echo "Error: stable SemVer 2.0.0 releases are immutable and require incrementing version.txt (expected patch, minor, or major; got '${INCREMENT:-none}')." >&2
+            exit 1
+          fi
           echo "Stable release detected with increment option: $INCREMENT. Proceeding to bump version..."
 
           if [ ! -f version.txt ]; then
@@ -54,7 +58,7 @@ runs:
           elif [ "$INCREMENT" = "patch" ]; then
             patch=$((patch + 1))
           else
-            echo "Error: unsupported increment '$INCREMENT' (expected none, patch, minor, or major)."
+            echo "Error: unsupported increment '$INCREMENT' (expected patch, minor, or major)."
             exit 1
           fi
 

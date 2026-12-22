@@ -91,18 +91,19 @@ function New-GitReleaseNotesMarkdown {
         [Parameter(Mandatory)] [string]$VersionTag,
         [Parameter(Mandatory)] [string]$OutDir,
         [string]$Repository = "",
-        [string]$BaseTag = "",
-        [string]$BaseTagPattern = "*-channel.stable"
+        [string]$BaseTag = ""
     )
 
     if ([string]::IsNullOrWhiteSpace($BaseTag)) {
         $rawTags = Invoke-GitUtf8 -RepoDir $RepoDir -Arguments @(
-            'tag', '-l', $BaseTagPattern, '--merged', 'HEAD', '--sort=-v:refname', '--sort=-creatordate'
+            'tag', '-l', 'v[0-9]*', '--merged', 'HEAD', '--sort=-v:refname', '--sort=-creatordate'
         )
+        $stableTagRx = [regex]'^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$'
         $resolvedBaseTag = ""
         foreach ($line in ($rawTags -split "\r?\n")) {
             $tag = $line.Trim()
             if (-not $tag -or $tag -eq $VersionTag) { continue }
+            if (-not $stableTagRx.IsMatch($tag)) { continue }
             $resolvedBaseTag = $tag
             break
         }
@@ -264,9 +265,10 @@ function New-Manifest {
         [System.Collections.Specialized.OrderedDictionary]$Sdks = [ordered]@{}
     )
 
+    $cleanSemVer = ($VersionTag.Trim()) -replace '^[vV]', ''
     $product = [ordered]@{
         "name"         = $ProductName
-        "version"      = $VersionTag
+        "version"      = $cleanSemVer
         "published_at" = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         "downloads"    = $Downloads
     }
@@ -288,37 +290,49 @@ function New-Manifest {
 function Resolve-BuildVersion {
     <#
     .SYNOPSIS
-    Resolves VersionTag (e.g. "v0.1.0-build.0-channel.dev") and CleanVersion
-    (e.g. "0.1.0") from an explicit -Version or from version.txt in RootDir.
+    Resolves SemVer Version (without leading "v", e.g. "0.1.0", "0.1.0-insider.42", "0.1.0-dev.0"),
+    Git VersionTag (with leading "v", e.g. "v0.1.0", "v0.1.0-insider.42", "v0.1.0-dev.0"),
+    and CleanVersion (core "MAJOR.MINOR.PATCH", e.g. "0.1.0") from an explicit -Version or version.txt.
     #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)] [string]$RootDir,
-        [string]$Version = ""
+        [string]$Version = "",
+        [ValidateSet('dev', 'insider', 'stable')]
+        [string]$Channel = "dev",
+        [ValidateRange(0, [int]::MaxValue)]
+        [int]$BuildNumber = 0
     )
 
-    if (-not $Version) {
+    $semVerRx = [regex]'^(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-(?<pre>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+(?<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+
+    if ([string]::IsNullOrWhiteSpace($Version)) {
         $versionFile = Join-Path $RootDir "version.txt"
         if (-not (Test-Path $versionFile)) {
             throw "Error: version.txt not found in directory $RootDir"
         }
-        $baseVersion = ((Get-Content -Path $versionFile -Raw).Trim()) -replace '^v', ''
-        if ($baseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
-            throw "Error: version.txt in $RootDir must contain a valid X.Y.Z SemVer, got '$baseVersion'"
+        $baseVersion = ((Get-Content -Path $versionFile -Raw).Trim()) -replace '^[vV]', ''
+        if ($baseVersion -notmatch '^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$') {
+            throw "Error: version.txt in $RootDir must contain a valid MAJOR.MINOR.PATCH SemVer, got '$baseVersion'"
         }
-        $versionTag = "v${baseVersion}-build.0-channel.dev"
         $cleanVersion = $baseVersion
-    } else {
-        $trimmed = $Version.Trim()
-        $versionTag = if ($trimmed.StartsWith("v")) { $trimmed } else { "v$trimmed" }
-        $cleanVersion = $versionTag -replace '^v', ''
-        if ($cleanVersion -match "^([0-9]+\.[0-9]+\.[0-9]+)") {
-            $cleanVersion = $matches[1]
+        switch ($Channel) {
+            'stable'  { $semVer = $baseVersion }
+            'insider' { $semVer = "${baseVersion}-insider.${BuildNumber}" }
+            default   { $semVer = "${baseVersion}-dev.${BuildNumber}" }
         }
+    } else {
+        $semVer = ($Version.Trim()) -replace '^[vV]', ''
+        $m = $semVerRx.Match($semVer)
+        if (-not $m.Success) {
+            throw "Error: -Version '$Version' is not a valid Semantic Versioning 2.0.0 version."
+        }
+        $cleanVersion = $m.Groups['core'].Value
     }
 
     return [PSCustomObject]@{
-        VersionTag   = $versionTag
+        Version      = $semVer
+        VersionTag   = "v$semVer"
         CleanVersion = $cleanVersion
     }
 }

@@ -25,8 +25,8 @@ It is consumed as a Git submodule (`build-lib/`) in [`nikrun/cli`](https://githu
 ## Overview
 
 - **Shared PowerShell Module (`ps-modules/Common/`):** Imported by each repository's `build.ps1`:
-  - `Resolve-BuildVersion` — Resolves `CleanVersion` (`X.Y.Z`) and `VersionTag` (`vX.Y.Z-build.N-channel.<dev|insider|stable>`) from `version.txt` or `-Version`.
-  - `New-GitReleaseNotesMarkdown` — Generates `<product>-<versionTag>-release-notes.md` (referenced in `manifest.json` under `specs["release-notes"]`) from Conventional Commits since the previous `*-channel.stable` tag (cumulative for both `stable` and `insider`).
+  - `Resolve-BuildVersion` — Resolves SemVer `Version` (`X.Y.Z`, `X.Y.Z-insider.N`, `X.Y.Z-dev.N` without `v`), Git `VersionTag` (`vX.Y.Z`, `vX.Y.Z-insider.N`, `vX.Y.Z-dev.N`), and `CleanVersion` (`X.Y.Z`) from `version.txt` or `-Version`.
+  - `New-GitReleaseNotesMarkdown` — Generates `<product>-<versionTag>-release-notes.md` (referenced in `manifest.json` under `specs["release-notes"]`) from Conventional Commits since the previous `vX.Y.Z` stable SemVer tag (cumulative for both `stable` and `insider`).
   - `New-Manifest` — Generates `manifest.json` describing product downloads, file sizes, SHA-256 checksums, and release metadata.
   - `New-ZipArchive` & `Get-FileSha256` — Cross-platform `.zip` packaging (preserving Unix executable permissions) and SHA-256 digest calculation.
   - `New-NpmCycloneDxSbom` — Generates CycloneDX JSON SBOMs (`*-sbom.cdx.json`) enriched with `package-lock.json` integrity hashes.
